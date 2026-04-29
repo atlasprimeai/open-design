@@ -1096,6 +1096,12 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
 
     let child;
     let acpSession = null;
+    const spawnStartedAt = Date.now();
+    let stderrTail = '';
+    let stdoutBytes = 0;
+    let lastStdoutAt = spawnStartedAt;
+    const SUBPROCESS_TIMEOUT_MS = Number(process.env.OD_SUBPROCESS_TIMEOUT_MS) || 10 * 60 * 1000;
+    const SSE_HEARTBEAT_MS = 15 * 1000;
     try {
       // When the agent definition sets `promptViaStdin`, pipe the composed
       // prompt through stdin instead of embedding it in argv. Bypasses the
@@ -1108,6 +1114,11 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
         cwd: cwd || undefined,
         shell: useShell,
       });
+      console.log(
+        `[od] spawn pid=${child.pid} agent=${agentId} bin=${path.basename(resolvedBin)} ` +
+        `project=${typeof projectId === 'string' ? projectId.slice(0, 8) : 'none'} ` +
+        `promptLen=${composed.length} stdin=${stdinMode}`,
+      );
       if (def.promptViaStdin && child.stdin) {
         // EPIPE from a fast-exiting CLI (bad auth, missing model, exit on
         // launch) would otherwise surface as an unhandled stream error and
@@ -1117,17 +1128,27 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
           if (err.code !== 'EPIPE') {
             send('error', { message: `stdin: ${err.message}` });
           }
+          console.log(`[od] stdin pid=${child.pid} error=${err.code || err.message}`);
         });
         child.stdin.end(composed, 'utf8');
       }
     } catch (err) {
       cleanPromptFile();
+      console.error(`[od] spawn failed: ${err.message}`);
       send('error', { message: `spawn failed: ${err.message}` });
       return res.end();
     }
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+
+    // Wrap the stdout 'data' listener so we can track byte volume and
+    // last-byte timestamp without altering the parser logic below.
+    const trackStdout = (chunk) => {
+      stdoutBytes += chunk.length;
+      lastStdoutAt = Date.now();
+    };
+    child.stdout.on('data', trackStdout);
 
     // Structured streams (Claude Code) go through a line-delimited JSON
     // parser that turns stream_event objects into UI-friendly events. For
@@ -1158,20 +1179,81 @@ export async function startServer({ port = 7456, returnServer = false } = {}) {
     } else {
       child.stdout.on('data', (chunk) => send('stdout', { chunk }));
     }
-    child.stderr.on('data', (chunk) => send('stderr', { chunk }));
+    child.stderr.on('data', (chunk) => {
+      send('stderr', { chunk });
+      // Keep last 4 KB of stderr for the exit log so silent failures
+      // (rate limit, auth error) leave a paper trail in the daemon log.
+      stderrTail = (stderrTail + chunk).slice(-4096);
+    });
+
+    // Subprocess timeout. Independent of SSE — protects against hangs where
+    // the subprocess is alive but stuck waiting on something that never
+    // arrives (API hang, stdin starvation, etc.).
+    const timeoutHandle = setTimeout(() => {
+      console.error(
+        `[od] timeout pid=${child.pid} after=${SUBPROCESS_TIMEOUT_MS}ms ` +
+        `stdoutBytes=${stdoutBytes} lastStdoutAgo=${Date.now() - lastStdoutAt}ms`,
+      );
+      send('error', { message: `subprocess timeout after ${SUBPROCESS_TIMEOUT_MS}ms` });
+      if (child && !child.killed) child.kill('SIGTERM');
+    }, SUBPROCESS_TIMEOUT_MS);
+
+    // SSE heartbeat. Sends a comment line every 15s so dead connections
+    // surface in seconds rather than minutes. Comment lines are ignored by
+    // EventSource clients but cause TCP traffic that breaks silent drops.
+    const heartbeatHandle = setInterval(() => {
+      try {
+        if (!res.writableEnded) {
+          res.write(`: ping ${Date.now()}\n\n`);
+        }
+      } catch {
+        // socket already gone — close handler will clean up
+      }
+    }, SSE_HEARTBEAT_MS);
 
     const kill = () => {
       if (child && !child.killed) child.kill('SIGTERM');
     };
+    let killReason = null;
+    // Browser tab hiccups, navigations, or transient network drops should NOT
+    // kill the in-flight subprocess. Claude continues to completion and writes
+    // its artifact to cwd; the user can browse it later via the project files
+    // pane. Only the timeout above kills runaway processes. Set
+    // OD_KILL_ON_SSE_CLOSE=1 to restore the legacy behavior.
+    const killOnSseClose = process.env.OD_KILL_ON_SSE_CLOSE === '1';
     res.on('close', () => {
-      if (!res.writableEnded) kill();
+      if (!res.writableEnded) {
+        if (killOnSseClose) {
+          killReason = 'sse-closed';
+          console.log(
+            `[od] sse-closed pid=${child.pid} elapsed=${Date.now() - spawnStartedAt}ms ` +
+            `stdoutBytes=${stdoutBytes} → killing child (legacy mode)`,
+          );
+          kill();
+        } else {
+          console.log(
+            `[od] sse-closed pid=${child.pid} elapsed=${Date.now() - spawnStartedAt}ms ` +
+            `stdoutBytes=${stdoutBytes} → letting child run to completion`,
+          );
+        }
+      }
     });
 
     child.on('error', (err) => {
+      console.error(`[od] child-error pid=${child?.pid} message=${err.message}`);
       send('error', { message: err.message });
       res.end();
     });
     child.on('close', (code, signal) => {
+      clearTimeout(timeoutHandle);
+      clearInterval(heartbeatHandle);
+      const elapsed = Date.now() - spawnStartedAt;
+      console.log(
+        `[od] child-close pid=${child.pid} code=${code} signal=${signal} ` +
+        `elapsed=${elapsed}ms stdoutBytes=${stdoutBytes} ` +
+        `killReason=${killReason ?? 'natural'}` +
+        (stderrTail ? ` stderrTail=${JSON.stringify(stderrTail.slice(-500))}` : ''),
+      );
       if (acpSession?.hasFatalError()) {
         return res.end();
       }
